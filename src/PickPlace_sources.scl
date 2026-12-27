@@ -1,0 +1,264 @@
+﻿TYPE "UDT_Pos"
+VERSION : 0.1
+   STRUCT
+      X : Real;
+      Y : Real;
+      Z : Real;
+   END_STRUCT;
+
+END_TYPE
+
+TYPE "UDT_Recipe"
+VERSION : 0.1
+   STRUCT
+      Pick { S7_SetPoint := 'False'} : "UDT_Pos";
+      SlotCount { S7_SetPoint := 'True'} : Int;
+      Slot { S7_SetPoint := 'False'} : Array[1..2] of "UDT_Pos";
+   END_STRUCT;
+
+END_TYPE
+
+FUNCTION_BLOCK "FB_PickPlace"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Start : Bool;
+      InPosX : Bool;
+      InPosY : Bool;
+      InPosZ : Bool;
+      PartPresent : Bool;
+      PalletPresent : Bool;
+      Stop : Bool;
+      EStop : Bool;
+      ActX : Real;
+      ActY : Real;
+      ActZ : Real;
+      Reset : Bool;
+      Detected : Bool;
+   END_VAR
+
+   VAR_OUTPUT 
+      TargetX : Real;
+      TargetY : Real;
+      TargetZ : Real;
+      Grab : Bool;
+      ConvPart : Bool;
+      ConvBox : Bool;
+      ConvExit : Bool;
+      LightGreen : Bool;
+      LightYellow : Bool;
+      LightRed : Bool;
+      PartCount : DInt;
+   END_VAR
+
+   VAR_IN_OUT 
+      Recipe : "UDT_Recipe";
+   END_VAR
+
+   VAR 
+      State : Int := 20;
+      tGrip {InstructionName := 'TON_TIME'; LibVersion := '1.0'; S7_SetPoint := 'False'} : TON_TIME;
+      Running { S7_SetPoint := 'True'} : Bool;
+      rStart {InstructionName := 'R_TRIG'; LibVersion := '1.0'} : R_TRIG;
+      PalletFull { S7_SetPoint := 'True'} : Bool;
+      rReset {InstructionName := 'R_TRIG'; LibVersion := '1.0'; S7_SetPoint := 'False'} : R_TRIG;
+      tJam {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      LastState { S7_SetPoint := 'True'} : Int;
+      FaultStep : Int;
+      SlotIdx : Int := 1;
+   END_VAR
+
+
+BEGIN
+	#tGrip(IN := (#State = 3) OR (#State = 7),
+	       PT := T#500ms);
+	
+	#rStart(CLK := #Start);
+	
+	#rReset(CLK := #Reset);
+	
+	IF #rStart.Q AND #State = 0 THEN
+	    #Running := TRUE;
+	END_IF;
+	
+	IF #Stop THEN
+	    #Running := FALSE;
+	END_IF;
+	
+	IF #EStop THEN
+	    #Running := FALSE;
+	    #TargetX := #ActX;
+	    #TargetY := #ActY;
+	    #TargetZ := #ActZ;
+	    #State := 20;
+	END_IF;
+	
+	IF NOT #PalletPresent THEN
+	    #PalletFull := FALSE;
+	    #SlotIdx := 1;
+	END_IF;
+	
+	#tJam(IN := (#State = #LastState) AND (#State = 1 OR #State = 2 OR #State = 4 OR #State = 5 OR #State = 6 OR #State = 8 OR #State = 21 OR #State = 22), PT := T#5s);
+	#LastState := #State;
+	
+	IF #tJam.Q OR ((#State = 4 OR #State = 5 OR #State = 6) AND NOT #Detected) THEN
+	    #Running := FALSE;
+	    #TargetX := #ActX;
+	    #TargetY := #ActY;
+	    #TargetZ := #ActZ;
+	    #FaultStep := #State;
+	    #State := 30;
+	END_IF;
+	
+	CASE #State OF
+	    0:  // Idle
+	        #Grab := FALSE;
+	        IF #Running AND #PartPresent AND #PalletPresent AND NOT #PalletFull THEN
+	            #TargetZ := 0.0;    // next: above pick
+	            #TargetY := #Recipe.Pick.Y;
+	            #TargetX := #Recipe.Pick.X;
+	            #State := 1;
+	        END_IF;
+	    1:  // Above pick
+	        IF #InPosX AND #InPosY AND #InPosZ THEN
+	            #TargetZ := #Recipe.Pick.Z;    // next: down to pick
+	            #State := 2;
+	        END_IF;
+	    2:  // Down to pick
+	        IF #InPosZ THEN
+	            #State := 3;
+	        END_IF;
+	    3:  // Grab
+	        #Grab := TRUE;
+	        IF #tGrip.Q THEN
+	            #TargetZ := 0.0;    // next: up with part
+	            #State := 4;
+	        END_IF;
+	    4:  // Up with part
+	        IF #InPosZ THEN
+	            #TargetX := #Recipe.Slot[#SlotIdx].X;    // next: above place
+	            #TargetY := #Recipe.Slot[#SlotIdx].Y;
+	            #State := 5;
+	        END_IF;
+	    5:  // Above place
+	        IF #InPosX AND #InPosY THEN
+	            #TargetZ := #Recipe.Slot[#SlotIdx].Z;   // next: down to place
+	            #State := 6;
+	        END_IF;
+	    6:  // Down to place
+	        IF #InPosZ THEN
+	            #State := 7;
+	            #PartCount := #PartCount + 1;
+	            IF #SlotIdx >= #Recipe.SlotCount THEN
+	                #PalletFull := TRUE;
+	                #SlotIdx := 1;
+	            ELSE
+	                #SlotIdx := #SlotIdx + 1;
+	            END_IF;
+	        END_IF;
+	    7:  // Release
+	        #Grab := FALSE;
+	        IF #tGrip.Q THEN
+	            #TargetZ := 0.0;    // next: up empty
+	            #State := 8;
+	        END_IF;
+	    8:  // Up empty
+	        IF #InPosZ THEN
+	            #State := 0;
+	        END_IF;
+	    20: // Emergency
+	        IF NOT #EStop AND #rReset.Q THEN
+	            #TargetZ := 0.0;
+	            #State := 21;
+	        END_IF;
+	    21: // Homing z
+	        IF #InPosZ THEN
+	            #TargetX := 0.0;
+	            #TargetY := 0.0;
+	            #State := 22;
+	        END_IF;
+	    22: // Homing X/Y
+	        IF #InPosX AND #InPosY THEN
+	            #State := 0;
+	        END_IF;
+	    30: // Fault: wait for operator to Reset
+	        IF NOT #EStop AND #rReset.Q THEN
+	            #TargetZ := 0.0;
+	            #State := 21;
+	        END_IF;
+	    ELSE
+	        #State := 0;  // safety: unknown state goes back to Idle
+	END_CASE;
+	
+	#ConvPart := NOT #PartPresent AND #State = 0 AND #Running;
+	#ConvBox := (NOT #PalletPresent OR #PalletFull) AND (#State = 0) AND #Running;
+	#ConvExit := #Running;
+	
+	#LightGreen := #Running;
+	#LightRed := (#State  = 20) OR (#State = 30);
+	#LightYellow := NOT #Running AND NOT #LightRed;
+	
+	
+END_FUNCTION_BLOCK
+
+FUNCTION_BLOCK "FB_Axis"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT 
+      Target : Real;
+      Actual : Real;
+      Tolerance : Real := 0.05;
+   END_VAR
+
+   VAR_OUTPUT 
+      SetPoint : Real;
+      InPos : Bool;
+   END_VAR
+
+
+BEGIN
+	#SetPoint := #Target;
+	
+	IF ABS(#Target-#Actual) <= #Tolerance THEN
+	    #InPos := TRUE;
+	ELSE
+	    #InPos := FALSE;
+	END_IF;
+	
+END_FUNCTION_BLOCK
+
+DATA_BLOCK "DB_Recipe"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+"UDT_Recipe"
+
+BEGIN
+   Pick.X := 8.1;
+   Pick.Y := 5.5;
+   Pick.Z := 5.0;
+   SlotCount := 2;
+   Slot[1].X := 3.15;
+   Slot[1].Y := 3.2;
+   Slot[1].Z := 10.0;
+   Slot[2].X := 3.15;
+   Slot[2].Y := 6.9;
+   Slot[2].Z := 10.0;
+
+END_DATA_BLOCK
+
+DATA_BLOCK "DB_Cmd"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR 
+      Target_X : Real;
+      Target_Y : Real;
+      Target_Z : Real;
+   END_VAR
+
+
+BEGIN
+
+END_DATA_BLOCK
+
